@@ -1,0 +1,36 @@
+/* DEK Panel – doplňky ke vzhledu Atelier panelu (styles.css). */
+[hidden] { display: none !important; }
+
+.topline { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+.topline .ver-line { margin: 0; }
+.gear { padding: 3px 8px; font-size: 12px; background: transparent; border-color: transparent; color: var(--muted); }
+.gear:hover { color: var(--text); border-color: var(--line); background: var(--surface); }
+
+/* Řádky tlačítek – 1 až 5 sloupců */
+.brow { display: grid; gap: 6px; margin-top: 6px; }
+details.block > summary + .brow { margin-top: 0; }
+.brow.cols1 { grid-template-columns: 1fr; }
+.brow.cols2 { grid-template-columns: repeat(2, 1fr); }
+.brow.cols3 { grid-template-columns: repeat(3, 1fr); }
+.brow.cols4 { grid-template-columns: repeat(4, 1fr); }
+.brow.cols5 { grid-template-columns: repeat(5, 1fr); }
+.brow button { justify-content: center; min-width: 0; padding: 6px 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.brow.cols5 button { font-size: 12px; letter-spacing: .02em; }
+.brow button.active { border-color: var(--accent); }
+.kw-accent { color: var(--accent); }
+
+#panel > p.muted { margin: 12px 0; }
+.diag-row { margin-top: 12px; text-align: right; }
+.lb-i { font-style: italic; }
+.lb-u { text-decoration: underline; }
+.chk.always { color: var(--text); }
+.attpick label { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; padding: 2px 0; word-break: break-word; }
+.attpick input { accent-color: var(--accent); margin-top: 2px; }
+
+/* Výpis / diagnostika se zavíracím křížkem */
+#logBox { position: relative; }
+#logBox:has(#log:empty) { display: none; }
+#logBox #log { padding-right: 26px; }
+#logClose { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 3px;
+  background: transparent; color: var(--muted, #888); font-size: 12px; line-height: 20px; cursor: pointer; }
+#logClose:hover { background: var(--line); color: var(--text); }

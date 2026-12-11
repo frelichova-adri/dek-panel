@@ -1,4 +1,5 @@
-/* Atelier DEK | Zakázky – panel (v0.7, testovací) */
+/* DEK Panel – panel v Outlooku. Vykreslí sekce / řádky / tlačítka podle konfigurace a spouští jejich akce.
+   Ukládání do složky je převzaté z Atelier DEK | Zakázky v0.7.2. */
 
 const $ = id => document.getElementById(id);
 const log = m => { $("log").textContent += m + "\n"; };
@@ -10,42 +11,389 @@ function call(obj, method, ...args) {
     obj[method](...args, r => r.status === Office.AsyncResultStatus.Succeeded ? resolve(r.value) : reject(r.error));
   });
 }
-const supports = v => Office.context.requirements.isSetSupported("Mailbox", v);
+const inOutlook = () => !!(window.Office && Office.context && Office.context.mailbox);
+const supports = v => inOutlook() && Office.context.requirements.isSetSupported("Mailbox", v);
 const errText = e => (e && (e.message || e.name)) || String(e);
-const cur = () => Office.context.mailbox.item;          // vždy aktuální e-mail
+const cur = () => inOutlook() ? Office.context.mailbox.item : null;   // vždy aktuální e-mail
 const isReadItem = it => it && typeof it.subject === "string";
 
-Office.onReady(() => {
-  applyOfficeTheme();
-  try { Office.context.mailbox.addHandlerAsync(Office.EventType.OfficeThemeChanged, () => applyOfficeTheme()); } catch (e) {}
-  /* Připnutý panel: při přepnutí e-mailu obnovit stav. */
-  try { Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, () => { clearLog(); attWatch = false; listWatch = false; refreshUi(); }); } catch (e) {}
-  initBlocks();
+var config = null;
+var busy = false;
+/* pomocné boxy, které se zobrazují v sekci kliknutého tlačítka */
+var HELPERS = ["pathBox", "forgetBox", "attChooser", "attList"];
 
-  initUlozeni();
-  initNastaveni();
+Office.onReady(() => {
+  $("ver").textContent = "v" + PANEL_VERSION;
+  if (inOutlook()) {
+    applyOfficeTheme();
+    try { Office.context.mailbox.addHandlerAsync(Office.EventType.OfficeThemeChanged, () => applyOfficeTheme()); } catch (e) {}
+    /* Připnutý panel: při přepnutí e-mailu obnovit stav. */
+    try { Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, () => { clearLog(); refreshUi(); }); } catch (e) {}
+  } else {
+    $("outsideWarn").hidden = false;
+    /* Test v prohlížeči: změna nastavení v druhém okně se hned projeví. */
+    window.addEventListener("storage", e => { if (e.key === "set-" + CONFIG_KEY) { config = loadConfig(); renderPanel(); } });
+  }
+  $("btnSettings").onclick = openSettings;
   $("btnDiag").onclick = onDiag;
-  initOdevzdani();
-  initKontrola();
-  initSablony();
-  refreshUi();
+  $("logClose").onclick = clearLog;
+  initPathBox();
+  initAttChooser();
+  config = loadConfig();
+  renderPanel();
 });
+
+/* ======================================================================= vykreslení */
+
+function renderPanel() {
+  const root = $("panel");
+  /* pomocné boxy zpět na parkoviště, než se obsah přepíše */
+  parkHelpers();
+  root.innerHTML = "";
+  for (const s of config.sections) {
+    const d = document.createElement("details");
+    d.className = "block";
+    d.dataset.key = "sec-" + s.id;
+    d.open = s.open;
+    const sum = document.createElement("summary");
+    sum.textContent = s.title;
+    d.appendChild(sum);
+    for (const r of s.rows) {
+      const row = document.createElement("div");
+      row.className = "brow cols" + r.buttons.length;
+      for (const b of r.buttons) row.appendChild(makeButton(b, r.buttons.length));
+      d.appendChild(row);
+    }
+    root.appendChild(d);
+  }
+  if (!config.sections.length) root.innerHTML = '<p class="muted">Panel je prázdný. Tlačítka přidáte v Nastavení.</p>';
+  initBlocks();
+  refreshUi();
+}
+
+function makeButton(b, cols) {
+  const el = document.createElement("button");
+  el.className = "pbtn" + labelClasses(b);
+  el.dataset.mode = buttonMode(b);
+  el.title = b.tip || (b.label.mode === "text" ? b.label.text : "");
+  if (b.label.mode === "icon") { el.innerHTML = iconSvg(b.label.icon); el.setAttribute("aria-label", b.tip || b.label.icon); }
+  else el.textContent = b.label.text;
+  el.onclick = () => runButton(b, el);
+  return el;
+}
 
 function refreshUi() {
   const it = cur();
   const read = isReadItem(it);
   $("fromWarn").innerHTML = "";
-  document.querySelectorAll(".compose-only").forEach(b => { b.disabled = !it || read; });
+  document.querySelectorAll("#panel .pbtn").forEach(btn => {
+    const m = btn.dataset.mode;
+    btn.disabled = m === "none" || (inOutlook() && (!it || (read && m !== "both")));
+  });
   hidePathBox();
-  hideSavePathBox();
   $("attWarn").hidden = true;
   $("attList").hidden = true;
   $("attChooser").hidden = true;
-  $("kontrolaNotes").hidden = true;
+  $("forgetBox").hidden = true;
   if (it && !read) checkFrom(it);
 }
 
-/* ---------- Sběr souborů ---------- */
+/* Pomocné boxy (cesta, výběr příloh, zapamatovaná cesta) se zobrazují v sekci kliknutého tlačítka. */
+var helperHost = null;  // var: Office.onReady může běžet dřív, než se sem skript dostane
+function placeHelpers(btn) {
+  const sec = btn && btn.closest("details.block");
+  if (!sec || sec === helperHost) return;
+  helperHost = sec;
+  HELPERS.forEach(id => sec.appendChild($(id)));
+}
+function parkHelpers() {
+  helperHost = null;
+  HELPERS.forEach(id => $("parking").appendChild($(id)));
+}
+
+/* ======================================================================= spuštění tlačítka */
+
+async function runButton(b, el) {
+  if (busy) return;
+  clearLog();
+  if (!inOutlook()) { log("Panel běží mimo Outlook – akce se tu nespouštějí."); return; }
+  const it = cur();
+  if (!it) { log("Otevři nějaký e-mail."); return; }
+  busy = true;
+  el.classList.add("active");
+  placeHelpers(el);
+  try {
+    for (const a of b.actions) {
+      const goOn = await runAction(a, it, el);
+      if (goOn === false) break;        // uživatel zrušil (Esc)
+      if (cur() !== it) { log("Mezitím jsi přepnul(a) e-mail – zbylé akce jsem nespustil."); break; }
+    }
+  } catch (e) {
+    log("CHYBA: " + errText(e));
+  } finally {
+    busy = false;
+    el.classList.remove("active");
+  }
+}
+
+const RULE_TYPES = new Set(["subject.prepend", "subject.append", "subject.remove", "subject.removePrefixes",
+  "body.insertText", "body.insertTextAtLine", "body.removeFirstLines"]);
+
+/* Vrací false = přerušit zbytek akcí tlačítka. */
+async function runAction(a, it, el) {
+  const def = ACTIONS[a.type];
+  if (!def) return true;
+  if (def.mode === "compose" && isReadItem(it)) { log("„" + def.title + "“ jde jen v rozepsané zprávě."); return false; }
+
+  if (RULE_TYPES.has(a.type)) {
+    try { await DekRunner.runRules({ actions: [a] }); }
+    catch (e) {
+      log("CHYBA: " + errText(e) + (a.type === "body.insertText" ? "\n(Klikni nejdřív do textu e-mailu na místo, kam se má text vložit.)" : ""));
+      return false;
+    }
+    return true;
+  }
+  switch (a.type) {
+    case "subject.keepFirstPrefix": return setSubject(keepFirstPrefix);
+    case "subject.clean": return setSubject(cleanSubject);
+    case "subject.status": return setStatus(a.status);
+    case "mail.replyTo": return sendTo(a, it, false);
+    case "mail.forwardTo": return sendTo(a, it, true);
+    case "atelier.save": return saveAction(a);
+    case "item.category": return addCategory(a, it);
+    case "code.run": {
+      const { errors } = await DekRunner.runScript(String(a.code || ""));
+      if (errors.length) { log("CHYBA ve vlastním kódu:\n• " + errors.map(errText).join("\n• ")); return false; }
+      return true;
+    }
+  }
+  return true;
+}
+
+/* ======================================================================= kategorie */
+
+/* Seznam kategorií uživatele (Outlook → Kategorie). null = nejde načíst. */
+async function masterCategories() {
+  if (!supports("1.8") || !Office.context.mailbox.masterCategories) return null;
+  try { return await call(Office.context.mailbox.masterCategories, "getAsync"); } catch (e) { return null; }
+}
+
+async function addCategory(a, it) {
+  const name = String(a.name || "").trim();
+  if (!name) { log("V akci chybí kategorie – doplň ji v Nastavení."); return false; }
+  if (!supports("1.8") || !it.categories) { log("Kategorie tu Outlook nepodporuje."); return false; }
+  const master = await masterCategories();
+  let use = name;
+  if (master) {
+    const m = master.find(c => c.displayName.toLowerCase() === name.toLowerCase());
+    if (!m) { log("Kategorie „" + name + "“ v Outlooku neexistuje. Vytvoř ji v Outlooku nebo vyber jinou v Nastavení."); return false; }
+    use = m.displayName;
+  }
+  const has = (await call(it.categories, "getAsync")) || [];
+  if (has.some(c => c.displayName.toLowerCase() === use.toLowerCase())) { log("Kategorie „" + use + "“ už u zprávy je."); return true; }
+  await call(it.categories, "addAsync", [use]);
+  log("✔ Přidána kategorie „" + use + "“.");
+  return true;
+}
+
+/* ======================================================================= předmět */
+
+async function setSubject(fn) {
+  const it = cur();
+  const before = await call(it.subject, "getAsync");
+  const after = fn(before);
+  if (after !== before) await call(it.subject, "setAsync", after);
+  return true;
+}
+
+async function setStatus(status) {
+  const it = cur();
+  const before = await call(it.subject, "getAsync");
+  const p = parseSubject(before);
+  if (status === "URGENT") {
+    if (p.urgent) { log("URGENT už v předmětu je."); return true; }
+    p.urgent = true;
+  } else {
+    if (p.status === status) { log("„" + status + "“ už v předmětu je."); return true; }
+    p.status = status;
+  }
+  const after = buildSubject(p);
+  if (after !== before) await call(it.subject, "setAsync", after);
+  return true;
+}
+
+/* ======================================================================= odpověď / přeposlání na adresu */
+
+function textToHtml(text, fontStyle) {
+  const st = fontStyle ? ' style="' + fontStyle.replace(/"/g, "'") + '"' : "";
+  return String(text || "").split(/\r?\n/).map(l => "<div" + st + ">" + (l.trim() ? escHtml(l).replace(/ {2}/g, " &nbsp;") : "<br>") + "</div>").join("");
+}
+
+async function sendTo(a, it, fwd) {
+  const to = splitEmails(a.to).filter(x => EMAIL_RE.test(x));
+  const cc = splitEmails(a.cc).filter(x => EMAIL_RE.test(x));
+  if (!to.length) { log("V akci chybí adresa Komu – doplň ji v Nastavení."); return false; }
+  const rcp = list => list.map(e => ({ displayName: e, emailAddress: e }));
+  const text = String(a.text || "");
+
+  /* --- Rozepsaná zpráva (nová / odpověď / přeposlání): doplnit adresy a text, odeslat ručně. */
+  if (!isReadItem(it)) {
+    await call(it.to, "setAsync", rcp(to));
+    if (cc.length) await call(it.cc, "setAsync", rcp(cc));
+    if (text.trim()) {
+      const type = await call(it.body, "getTypeAsync");
+      if (type === Office.CoercionType.Html) {
+        const html = await call(it.body, "getAsync", Office.CoercionType.Html);
+        await call(it.body, "prependAsync", textToHtml(text, detectFontStyle(html)) + "<div><br></div>", { coercionType: Office.CoercionType.Html });
+      } else await call(it.body, "prependAsync", text + "\n\n", { coercionType: Office.CoercionType.Text });
+    }
+    log("✔ Adresa" + (text.trim() ? " a text doplněny" : " doplněna") + ".");
+    if (fwd && a.pickAtt !== false) {
+      const atts = (await call(it, "getAttachmentsAsync")).filter(x => !x.isInline);
+      if (atts.length) { showAttChooser(atts); log("Vyber přílohy k přeposlání a pak zprávu odešli."); return true; }
+      log("Zpráva nemá přílohy. (Při Odpovědět se přílohy nepřenášejí – použij Přeposlat.)");
+    }
+    log("Zkontroluj zprávu a odešli ji.");
+    return true;
+  }
+
+  /* --- Přijatá zpráva: otevře novou zprávu s adresou, předmětem RE:/FW:, textem a citací. */
+  const subject = (fwd ? "FW: " : "RE: ") + removeAllPrefixes(it.subject || "");
+  let orig = "";
+  try { orig = await call(it.body, "getAsync", Office.CoercionType.Html); } catch (e) {}
+  const from = it.from ? (it.from.displayName ? it.from.displayName + " <" + it.from.emailAddress + ">" : it.from.emailAddress) : "";
+  const toList = (it.to || []).map(r => r.displayName || r.emailAddress).join("; ");
+  const date = it.dateTimeCreated ? new Date(it.dateTimeCreated).toLocaleString("cs-CZ") : "";
+  const header = '<hr><div><b>Od:</b> ' + escHtml(from) + '<br><b>Odesláno:</b> ' + escHtml(date) +
+    '<br><b>Komu:</b> ' + escHtml(toList) + '<br><b>Předmět:</b> ' + escHtml(it.subject || "") + "</div><br>";
+  const htmlBody = textToHtml(text, "") + "<div><br></div>" + header + (orig.replace(/^[\s\S]*<body[^>]*>|<\/body>[\s\S]*$/gi, "") || "");
+
+  const opts = { toRecipients: to, ccRecipients: cc, subject, htmlBody };
+  /* Při přeposlání přiložit původní e-mail (i s jeho přílohami). */
+  const hasAtt = (it.attachments || []).some(x => !x.isInline);
+  if (fwd && hasAtt && it.itemId) opts.attachments = [{ type: "item", itemId: it.itemId, name: it.subject || "e-mail" }];
+
+  const open = o => new Promise((res, rej) => {
+    const mb = Office.context.mailbox;
+    if (mb.displayNewMessageFormAsync) mb.displayNewMessageFormAsync(o, r => r.status === Office.AsyncResultStatus.Succeeded ? res() : rej(r.error));
+    else { mb.displayNewMessageForm(o); res(); }
+  });
+  try { await open(opts); }
+  catch (e) {
+    if (!opts.attachments) throw e;
+    delete opts.attachments;
+    await open(opts);
+    log("⚠ Původní e-mail se nepodařilo přiložit (" + errText(e) + ") – přílohy přidej ručně.");
+  }
+  log("✔ Otevřel jsem novou zprávu pro " + to.join(", ") + ". Zkontroluj ji a odešli.");
+  if (fwd && hasAtt && opts.attachments) log("Výběr jednotlivých příloh: klikni v Outlooku na Přeposlat a použij tlačítko v okně přeposlání.");
+  return true;
+}
+
+/* ======================================================================= Uložit do složky – pole pro cestu */
+
+var pathResolve = null;  // var: Office.onReady může běžet dřív, než se sem skript dostane
+
+function initPathBox() {
+  const inp = $("pathInput");
+  inp.oninput = updatePathFound;
+  $("alwaysChk").onchange = updatePathFound;
+  inp.onkeydown = e => {
+    if (e.key === "Enter") { e.preventDefault(); finishPath("ok"); }
+    else if (e.key === "Escape") { e.preventDefault(); finishPath("cancel"); }
+  };
+  $("pathOk").onclick = () => finishPath("ok");
+  $("pathAlt").onclick = () => finishPath("cancel");
+  /* „Vždy uložit“ – pruh se zapamatovanou cestou a tlačítkem Změnit */
+  const fb = document.createElement("div");
+  fb.id = "forgetBox"; fb.className = "note"; fb.hidden = true;
+  $("parking").appendChild(fb);
+}
+
+/* Zeptá se na cestu. Vrátí { path, always } nebo null (zrušeno). */
+function askSavePath(a) {
+  if (pathResolve) finishPath("cancel");
+  $("pathKeys").textContent = "(Enter = pokračovat, Esc = zrušit)";
+  $("pathAlt").textContent = "Zrušit";
+  $("alwaysChk").checked = false;
+  $("pathInput").value = cleanPath(a.path || "");
+  $("pathBox").hidden = false;
+  updatePathFound();
+  $("pathInput").focus();
+  return new Promise(res => { pathResolve = res; });
+}
+
+function finishPath(how) {
+  const res = pathResolve;
+  const v = cleanPath($("pathInput").value);
+  if (how === "ok" && !v) { $("pathInput").focus(); return; }
+  pathResolve = null;
+  $("pathBox").hidden = true;
+  if (!res) return;
+  if (how !== "ok") return res(null);
+  res({ path: v, always: $("alwaysChk").checked });
+}
+
+function hidePathBox() { if (pathResolve) finishPath("cancel"); $("pathBox").hidden = true; }
+
+function lastSegment(path) {
+  const segs = String(path).split(/[\\/]+/).filter(Boolean);
+  return segs.length ? segs[segs.length - 1] : "";
+}
+
+function updatePathFound() {
+  const el = $("pathFound");
+  const v = cleanPath($("pathInput").value);
+  const always = $("alwaysChk").checked;
+  $("pathOk").textContent = always ? "Uložit" : "Otevřít složku…";
+  if (!v) { el.textContent = "Vlož cestu do složky."; el.className = "found none"; return; }
+  const last = lastSegment(v);
+  el.textContent = (always ? "✔ Uloží rovnou do: " : "Průzkumník se otevře ve: ") + last;
+  el.className = "found";
+}
+
+/* Akce Uložit do složky. */
+async function saveAction(a) {
+  const what = a.what || "all";
+  const remembered = cleanPath(a.path || "");
+  if (a.always && remembered) {
+    showForget(a);
+    await startSave(what, remembered, false, false);
+    return true;
+  }
+  const r = await askSavePath(a);
+  if (!r) return false;
+  if (r.always) {
+    a.path = r.path; a.always = true; delete a.podklady;
+    await persistConfig();
+    showForget(a);
+  }
+  await startSave(what, r.path, false, !r.always);
+  return true;
+}
+
+function showForget(a) {
+  const fb = $("forgetBox");
+  fb.innerHTML = "";
+  fb.append("Ukládá se vždy do: ", Object.assign(document.createElement("b"), { textContent: lastSegment(a.path) }), " ");
+  const btn = document.createElement("button");
+  btn.className = "ghost-btn"; btn.textContent = "Změnit";
+  btn.onclick = async () => {
+    a.always = false;
+    await persistConfig();
+    fb.hidden = true;
+    clearLog(); log("Příště se zeptám na cestu.");
+  };
+  fb.appendChild(btn);
+  fb.hidden = false;
+}
+
+/* Uloží aktuální konfiguraci (po změně z panelu, např. zapamatovaná cesta). */
+async function persistConfig() {
+  try { await setSetting(CONFIG_KEY, stripIds(config)); } catch (e) { log("Nastavení se nepodařilo uložit: " + errText(e)); }
+}
+
+/* ======================================================================= uložení do složky (okno ulozit.html) */
 
 const FMT = () => Office.MailboxEnums.AttachmentContentFormat;
 
@@ -56,12 +404,11 @@ function contentToFile(name, c) {
   throw new Error("příloha je jen odkaz do cloudu");
 }
 
-/* Načte jednu přílohu; při neplatném ID jednou zopakuje s čerstvým seznamem příloh. */
 async function fetchAttachment(it, a, freshList) {
   try {
     return contentToFile(a.name, await call(it, "getAttachmentContentAsync", a.id));
   } catch (e) {
-    if (cur() !== it) throw new Error("mezitím jsi přepnula e-mail");
+    if (cur() !== it) throw new Error("mezitím jsi přepnul(a) e-mail");
     const list = await freshList();
     const again = list.find(x => x.name === a.name && x.size === a.size && x.id !== a.id) || list.find(x => x.name === a.name);
     if (!again) throw e;
@@ -70,18 +417,13 @@ async function fetchAttachment(it, a, freshList) {
   }
 }
 
-/* Vrátí { files, errors }. mode: "all" | "email" | "att". Přílohy se načítají souběžně. */
 async function collectFiles(it, mode = "all") {
   const read = isReadItem(it);
   const wantEmail = mode !== "att", wantAtt = mode !== "email";
   const files = [], errors = [];
-
-  const listAtts = read
-    ? async () => (cur().attachments || [])
-    : async () => await call(it, "getAttachmentsAsync");
+  const listAtts = read ? async () => (cur().attachments || []) : async () => await call(it, "getAttachmentsAsync");
   const atts = wantAtt ? (await listAtts()).filter(a => !a.isInline) : [];
 
-  /* 1) samotný e-mail */
   const emailTask = !wantEmail ? null : (async () => {
     if (read) {
       if (!supports("1.14")) throw new Error("uložení e-mailu tu není podporováno");
@@ -93,7 +435,6 @@ async function collectFiles(it, mode = "all") {
     return { name: safeName(subject) + ".eml", text: buildEml({ subject, html, from: m ? m[1].trim() : "" }) };
   })();
 
-  /* 2) přílohy – souběžně, max. 3 najednou */
   let active = 0; const queue = [];
   const limit = fn => new Promise((res, rej) => {
     const run = () => { active++; fn().then(res, rej).finally(() => { active--; if (queue.length) queue.shift()(); }); };
@@ -107,84 +448,25 @@ async function collectFiles(it, mode = "all") {
   return { files, errors };
 }
 
-/* ---------- Uložení přes samostatné okno ---------- */
-
-let pendingSave = null;
-
-function initUlozeni() {
-  $("podkladyChk").checked = getSetting("podklady", true) !== false;
-  $("podkladyChk").onchange = () => { setSetting("podklady", $("podkladyChk").checked); updateSavePathFound(); };
-  document.querySelectorAll(".save-btn").forEach(b => { b.onclick = () => showSavePathBox(b.dataset.save); });
-  const inp = $("savePathInput");
-  inp.oninput = updateSavePathFound;
-  inp.onkeydown = e => {
-    if (e.key === "Enter") { e.preventDefault(); confirmSavePath(); }
-    else if (e.key === "Escape") { e.preventDefault(); hideSavePathBox(); }
-  };
-  $("savePathOk").onclick = confirmSavePath;
-  $("savePathPick").onclick = () => { const m = pendingSave; hideSavePathBox(); if (m) startSave(m, null); };
-}
-
-function showSavePathBox(mode) {
-  pendingSave = mode;
-  document.querySelectorAll(".save-btn").forEach(b => b.classList.toggle("active", b.dataset.save === mode));
-  $("savePathBox").hidden = false;
-  $("savePathInput").value = "";
-  updateSavePathFound();
-  $("savePathInput").focus();
-}
-
-function hideSavePathBox() {
-  pendingSave = null;
-  $("savePathBox").hidden = true;
-  document.querySelectorAll(".save-btn").forEach(b => b.classList.remove("active"));
-}
-
-function lastSegment(path) {
-  const segs = String(path).split(/[\\/]+/).filter(Boolean);
-  return segs.length ? segs[segs.length - 1] : "";
-}
-
-function updateSavePathFound() {
-  const el = $("savePathFound");
-  const v = cleanPath($("savePathInput").value);
-  if (!v) { el.textContent = "Vlož cestu, nebo použij Vybrat ve složkách…"; el.className = "found none"; return; }
-  const last = lastSegment(v);
-  const podklady = $("podkladyChk").checked && last.toUpperCase() !== "PODKLADY";
-  el.textContent = "✔ Složka: " + last + (podklady ? " \\ PODKLADY" : "");
-  el.className = "found";
-}
-
-function confirmSavePath() {
-  const v = cleanPath($("savePathInput").value);
-  if (!v) { $("savePathInput").focus(); return; }
-  const m = pendingSave;
-  hideSavePathBox();
-  if (m) startSave(m, v);
-}
-
-/* Uloží podle režimu. path = cesta z pole (okno uloží samo), null = ruční výběr v okně. */
-async function startSave(mode, path) {
+/* path = cesta; browse = true → okno otevře Průzkumníka v té složce, false → uloží rovnou. */
+async function startSave(mode, path, podklady, browse) {
   clearLog();
   const it = cur();
-  if (!it) { log("Otevři nějaký e-mail."); return; }
   if (!Office.context.requirements.isSetSupported("DialogApi", "1.2")) { log("! Okno pro ukládání tu není podporováno."); return; }
-
-  /* Načítání souborů začne hned – běží, zatímco se otevírá okno. */
   const collecting = collectFiles(it, mode);
   collecting.catch(() => {});
 
-  const url = new URL("dialog.html", window.location.href);
+  const url = new URL("ulozit.html", window.location.href);
   url.searchParams.set("t", document.documentElement.dataset.theme || "light");
-  url.searchParams.set("podklady", $("podkladyChk").checked ? "1" : "0");
-  if (path) {
-    url.searchParams.set("path", path);
-  } else {
+  url.searchParams.set("podklady", podklady ? "1" : "0");
+  if (path) url.searchParams.set("path", path);
+  if (path && browse) url.searchParams.set("browse", "1");
+  if (!path) {
     const subject = isReadItem(it) ? it.subject : await call(it.subject, "getAsync").catch(() => "");
     const m = String(subject || "").match(/\d{4}-\d{6}/);
     if (m) url.searchParams.set("q", m[0]);
   }
-  log(path ? "Ukládám…" : "Vyber složku v okně…");
+  log(path && !browse ? "Ukládám…" : "Vyber složku v okně…");
 
   Office.context.ui.displayDialogAsync(url.href, { height: 60, width: 35, displayInIframe: false, promptBeforeOpen: false }, res => {
     if (res.status !== Office.AsyncResultStatus.Succeeded) { log("Okno nejde otevřít: " + res.error.message); return; }
@@ -227,189 +509,50 @@ async function startSave(mode, path) {
   });
 }
 
-/* ---------- Testovací funkce ---------- */
+/* ======================================================================= přeposlání – výběr příloh */
 
-async function checkFrom(it) {
-  if (!supports("1.7")) return;
-  try {
-    const from = await call(it.from, "getAsync");
-    const addr = (from && from.emailAddress) || "";
-    $("fromWarn").innerHTML = /ta\.praha@/i.test(addr)
-      ? '<div class="warn">⚠ Odesíláš z ta.praha! ⚠</div>' : "";
-  } catch (e) {}
+var chooserAtts = [], attHandlerFor = null;  // var: Office.onReady může běžet dřív, než se sem skript dostane
+
+function initAttChooser() {
+  $("attChooserOk").onclick = () => confirmAttChooser(false);
+  $("attChooserAll").onclick = () => confirmAttChooser(true);
+  $("attChooser").addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); confirmAttChooser(false); }
+    else if (e.key === "Escape") { e.preventDefault(); $("attChooser").hidden = true; }
+  });
 }
 
-function onDiag() {
-  clearLog();
-  const d = Office.context.diagnostics || {};
-  let th = "?";
-  try { th = JSON.stringify(Office.context.officeTheme); } catch (e) {}
-  log("Aplikace: " + d.host + " | " + d.platform + " | " + d.version);
-  log("Účet: " + Office.context.mailbox.userProfile.emailAddress);
-  log("Režim: " + (isReadItem(cur()) ? "čtení" : "psaní") + " | motiv: " + document.documentElement.dataset.theme);
-  log("officeTheme: " + th);
-  const sets = ["1.8", "1.12", "1.13", "1.14", "1.15"].map(v => v + "=" + (supports(v) ? "ano" : "ne"));
-  log("Mailbox: " + sets.join(", "));
-  let rs = "?", ls = "?";
-  try { const v = Office.context.roamingSettings.get("podpis"); rs = v ? v.length + " znaků" : "prázdné"; } catch (e) { rs = "nedostupné"; }
-  try { const v = localStorage.getItem("set-podpis"); ls = v ? JSON.parse(v).length + " znaků" : "prázdné"; } catch (e) { ls = "nedostupné"; }
-  log("Podpis – Outlook: " + rs + " | prohlížeč: " + ls);
+function showAttChooser(atts) {
+  chooserAtts = atts;
+  $("attPickList").innerHTML = atts.map((a, i) =>
+    '<label><input type="checkbox" data-i="' + i + '" checked> ' + escHtml(a.name) + "</label>").join("");
+  $("attChooser").hidden = false;
+  $("attChooserOk").focus();
 }
 
-/* ---------- Odevzdání zakázky ---------- */
-
-let pendingTpl = null;
-
-function initOdevzdani() {
-  $("btnUrgent").onclick = () => editSubject(p => {
-    if (p.urgent) return "URGENT už v předmětu je.";
-    p.urgent = true;
-  });
-  $("btnKeKontrole").onclick = () => editSubject(p => {
-    if (p.status === "Ke kontrole") return "„Ke kontrole“ už v předmětu je.";
-    p.status = "Ke kontrole";
-  });
-  $("btnRozpracovane").onclick = () => editSubject(p => {
-    if (p.status === "Rozpracované") return "„Rozpracované“ už v předmětu je.";
-    p.status = "Rozpracované";
-  });
-  $("btnKontrolaVO").onclick = () => editSubject(p => {
-    if (p.status === "Kontrola VO") return "„Kontrola VO“ už v předmětu je.";
-    p.status = "Kontrola VO";
-  });
-  document.querySelectorAll(".tpl").forEach(b => { b.onclick = () => showPathBox(b.dataset.tpl); });
-
-  const inp = $("pathInput");
-  inp.oninput = updatePathFound;
-  inp.onkeydown = e => {
-    if (e.key === "Enter") { e.preventDefault(); confirmPath(true); }
-    else if (e.key === "Escape") { e.preventDefault(); confirmPath(false); }
-  };
-  $("pathOk").onclick = () => confirmPath(true);
-  $("pathSkip").onclick = () => confirmPath(false);
-}
-
-/* Upraví předmět rozepsaného e-mailu. fn vrátí text = nic neměnit (jen hláška). */
-async function editSubject(fn) {
-  clearLog();
+async function confirmAttChooser(keepAll) {
   const it = cur();
-  if (!it || isReadItem(it)) return;
-  try {
-    const before = await call(it.subject, "getAsync");
-    const p = parseSubject(before);
-    const msg = fn(p);
-    if (msg) { log(msg); return; }
-    const after = buildSubject(p);
-    if (after !== before) await call(it.subject, "setAsync", after);
-  } catch (e) { log("CHYBA: " + errText(e)); }
-}
-
-function showPathBox(key) {
-  pendingTpl = key;
-  document.querySelectorAll(".tpl").forEach(b => b.classList.toggle("active", b.dataset.tpl === key));
-  $("pathBox").hidden = false;
-  $("pathInput").value = "";
-  updatePathFound();
-  $("pathInput").focus();
-}
-
-function hidePathBox() {
-  pendingTpl = null;
-  $("pathBox").hidden = true;
-  document.querySelectorAll(".tpl").forEach(b => b.classList.remove("active"));
-}
-
-function updatePathFound() {
-  const v = cleanPath($("pathInput").value);
-  const el = $("pathFound");
-  if (!v) { el.textContent = "Bez cesty se vloží místa k doplnění."; el.className = "found none"; return; }
-  const code = codeFromPath(v);
-  el.textContent = code ? "✔ Číslo zakázky: " + code : "Číslo zakázky v cestě nenalezeno – vloží se " + CODE_PLACEHOLDER();
-  el.className = code ? "found" : "found none";
-}
-
-async function confirmPath(usePath) {
-  const key = pendingTpl;
-  const path = usePath ? cleanPath($("pathInput").value) : "";
-  hidePathBox();
-  if (key) await applyTemplate(key, path);
-}
-
-async function applyTemplate(key, path) {
-  clearLog();
-  const it = cur();
-  const tpl = TEMPLATES[key];
-  if (!it || isReadItem(it) || !tpl) return;
-  try {
-    /* Předmět */
-    const before = await call(it.subject, "getAsync");
-    const p = parseSubject(before);
-    const keep = p.code && !/x{6}/i.test(p.code) ? p.code : null;   // už zadané číslo neztratit
-    p.code = (path && codeFromPath(path)) || keep || CODE_PLACEHOLDER();
-    p.typ = tpl.typ;
-    await call(it.subject, "setAsync", buildSubject(p));
-
-    /* Text – jen pokud tam ještě není */
-    const html = await call(it.body, "getAsync", Office.CoercionType.Html);
-    const text = htmlToText(html);
-    const existing = Object.values(TEMPLATES).find(t => text.includes(plainFirstLine(t)));
-    if (existing) {
-      log(existing === tpl
-        ? "Předmět upraven. Text šablony už v e-mailu je – nevkládám ho znovu."
-        : "Předmět upraven. V e-mailu už je text jiné šablony – nový jsem nevložila. Smaž starý text a klikni znovu.");
-    } else {
-      /* Podpis z Nastavení – jen když je vyplněný a v nové části e-mailu (nad citací) ještě není */
-      let sig = getSetting("podpis", "") || "";
-      const key = signatureKey(sig);
-      if (!sig) log("Pozn.: podpis v Nastavení není vyplněný – vkládám bez podpisu.");
-      else if (key && ownPart(text).includes(key)) { sig = ""; log("Podpis už v e-mailu je – nevkládám ho podruhé."); }
-      const type = await call(it.body, "getTypeAsync");
-      if (type === Office.CoercionType.Html) {
-        await call(it.body, "prependAsync", buildBodyHtml(tpl, path, detectFontStyle(html), sig), { coercionType: Office.CoercionType.Html });
-      } else {
-        const txt = htmlToText(buildBodyHtml(tpl, path, "", sig));
-        await call(it.body, "prependAsync", txt + "\n\n", { coercionType: Office.CoercionType.Text });
-      }
-    }
-    watchAttachments(it);
-  } catch (e) { log("CHYBA: " + errText(e)); }
-}
-
-/* Text nad citací původního e-mailu (před první hlavičkou „Od:“ / „From:“ nebo oddělovačem). */
-function ownPart(text) {
-  const t = String(text || "");
-  const cuts = [/(^|\n)\s*(Od|From)\s*:\s/i, /(^|\n)\s*_{10,}/, /(^|\n)\s*-{5,}\s*(Původní|Original)/i]
-    .map(re => { const m = t.match(re); return m ? m.index : -1; }).filter(i => i >= 0);
-  return cuts.length ? t.slice(0, Math.min(...cuts)) : t;
-}
-
-/* ---------- Upozornění „Připoj přílohy!“ ---------- */
-
-let attWatch = false, listWatch = false, attHandlerFor = null;
-
-async function checkAttachments(it) {
-  if (!it || it !== cur() || isReadItem(it)) { $("attWarn").hidden = true; $("attList").hidden = true; return; }
-  try {
-    const atts = (await call(it, "getAttachmentsAsync")).filter(a => !a.isInline);
-    $("attWarn").hidden = !attWatch || atts.length > 0;
-    if (listWatch) renderAttList(atts);
-  } catch (e) { /* nevadí */ }
-}
-
-function ensureAttHandler(it) {
-  if (attHandlerFor !== it) {
-    attHandlerFor = it;
-    try { it.addHandlerAsync(Office.EventType.AttachmentsChanged, () => checkAttachments(cur())); } catch (e) {}
+  $("attChooser").hidden = true;
+  if (!it || isReadItem(it) || keepAll) { clearLog(); log("✔ Přeposílám všechny přílohy. Zkontroluj zprávu a odešli ji."); return; }
+  const remove = [...$("attPickList").querySelectorAll("input:not(:checked)")].map(c => chooserAtts[+c.dataset.i]);
+  if (!remove.length) { clearLog(); log("✔ Přeposílám všechny přílohy. Zkontroluj zprávu a odešli ji."); return; }
+  const failed = [];
+  for (const a of remove) {
+    try { await call(it, "removeAttachmentAsync", a.id); } catch (e) { failed.push(a.name); }
   }
+  try { await call(it, "saveAsync"); } catch (e) {}
+  await new Promise(r => setTimeout(r, 500));
+  clearLog();
+  try {
+    const now = (await call(it, "getAttachmentsAsync")).filter(a => !a.isInline);
+    const still = remove.filter(a => now.some(n => n.name === a.name && n.size === a.size));
+    if (still.length || failed.length) {
+      log("⚠ Tyto přílohy se nepodařilo odebrat – odeber je ručně:\n• " + [...new Set([...failed, ...still.map(a => a.name)])].join("\n• "));
+    } else log("✔ Odebráno příloh: " + remove.length + ". Zkontroluj zprávu a odešli ji.");
+    renderAttList(now);
+  } catch (e) { log("CHYBA: " + errText(e)); }
 }
 
-function watchAttachments(it) {
-  attWatch = true;
-  ensureAttHandler(it);
-  checkAttachments(it);
-}
-
-/* Seznam příloh k odeslání (blok Kontrola). */
 function renderAttList(atts) {
   const box = $("attList");
   box.hidden = false;
@@ -421,188 +564,77 @@ function renderAttList(atts) {
   box.innerHTML = '<div class="ttl">Přílohy k odeslání (' + atts.length + ")</div>" + rows;
 }
 
-/* ---------- Kontrola zakázky ---------- */
+/* ======================================================================= upozornění na odesílatele */
 
-function initKontrola() {
-  $("btnKontrola").onclick = () => insertAtCursor(kontrolaSpan());
-  $("btnBezKontroly").onclick = () => insertAtCursor(bezKontrolySpan());
-  $("btnKontrolaSK").onclick = () => runKontrola("SK");
-  $("btnKontrolaTZ").onclick = () => runKontrola("TZ");
-  document.querySelectorAll('input[name="attMode"]').forEach(r => { r.onchange = updateAttMode; });
-  $("attChooserOk").onclick = confirmAttChooser;
-  $("attChooser").addEventListener("keydown", e => {
-    if (e.key === "Enter") { e.preventDefault(); confirmAttChooser(); }
-    else if (e.key === "Escape") { e.preventDefault(); $("attChooser").hidden = true; }
+async function checkFrom(it) {
+  if (!supports("1.7")) return;
+  try {
+    const from = await call(it.from, "getAsync");
+    const addr = (from && from.emailAddress) || "";
+    $("fromWarn").innerHTML = /ta\.praha@/i.test(addr) ? '<div class="warn">⚠ Odesíláš z ta.praha! ⚠</div>' : "";
+  } catch (e) {}
+}
+
+/* ======================================================================= okno nastavení */
+
+var settingsDialog = null;  // var: Office.onReady může běžet dřív, než se sem skript dostane
+
+function currentState() { return { config }; }
+
+async function saveState(state) {
+  const cfg = withIds(state.config);
+  const size = settingsSize({ config: cfg });
+  const r1 = await setSetting(CONFIG_KEY, stripIds(cfg));
+  config = cfg;
+  renderPanel();
+  const roaming = r1 === "ok";
+  return { ok: true, roaming, size, limit: ROAMING_LIMIT };
+}
+
+function openSettings() {
+  const url = new URL("nastaveni.html", window.location.href);
+  url.searchParams.set("t", document.documentElement.dataset.theme || "light");
+  if (!inOutlook() || !Office.context.requirements.isSetSupported("DialogApi", "1.2")) {
+    /* mimo Outlook (test v prohlížeči): okno načte a uloží nastavení samo v tomto prohlížeči */
+    url.searchParams.set("standalone", "1");
+    window.open(url.href, "dekpanel-nastaveni", "width=1200,height=800");
+    return;
+  }
+  if (settingsDialog) { try { settingsDialog.close(); } catch (e) {} settingsDialog = null; }
+  Office.context.ui.displayDialogAsync(url.href, { height: 85, width: 75, displayInIframe: false, promptBeforeOpen: false }, res => {
+    if (res.status !== Office.AsyncResultStatus.Succeeded) { clearLog(); log("Okno nastavení nejde otevřít: " + res.error.message); return; }
+    const dialog = settingsDialog = res.value;
+    const toChild = s => dialog.messageChild(s);
+    const receive = msgReceiver(async (type, payload) => {
+      if (type === "ready") {
+        const cats = await masterCategories();
+        sendMsg(toChild, "init", Object.assign(currentState(), { categories: (cats || []).map(c => ({ name: c.displayName, color: c.color })) }));
+      }
+      else if (type === "save") {
+        try { sendMsg(toChild, "saved", await saveState(payload)); }
+        catch (e) { sendMsg(toChild, "saved", { ok: false, error: errText(e) }); }
+      } else if (type === "close") { try { dialog.close(); } catch (e) {} settingsDialog = null; }
+    });
+    dialog.addEventHandler(Office.EventType.DialogMessageReceived, arg => receive(arg.message));
+    dialog.addEventHandler(Office.EventType.DialogEventReceived, () => { settingsDialog = null; });
   });
 }
 
-async function insertAtCursor(spanHtml) {
+/* ======================================================================= diagnostika */
+
+function onDiag() {
   clearLog();
-  const it = cur();
-  if (!it || isReadItem(it)) return;
-  try {
-    await call(it.body, "setSelectedDataAsync", spanHtml + "&nbsp;", { coercionType: Office.CoercionType.Html });
-  } catch (e) { log("CHYBA: " + errText(e) + "\n(Klikni nejdřív do textu e-mailu na místo, kam se má text vložit.)"); }
-}
-
-function showNotes(problems) {
-  const box = $("kontrolaNotes");
-  if (!problems.length) { box.hidden = true; return; }
-  box.innerHTML = "<b>⚠ Zkontroluj:</b><ul>" + problems.map(p => "<li>" + escHtml(p) + "</li>").join("") + "</ul>";
-  box.hidden = false;
-}
-
-async function runKontrola(kind) {
-  clearLog();
-  $("kontrolaNotes").hidden = true;
-  $("attChooser").hidden = true;
-  const it = cur();
-  if (!it || isReadItem(it)) return;
-  try {
-    const html = await call(it.body, "getAsync", Office.CoercionType.Html);
-    const subject = await call(it.subject, "getAsync");
-    const atts = (await call(it, "getAttachmentsAsync")).filter(a => !a.isInline);
-
-    /* Zadání z přílohy .eml (jen SK) */
-    let zadani = null;
-    if (kind === "SK") {
-      const emlAtt = atts.find(a => /\.eml$/i.test(a.name) || a.attachmentType === Office.MailboxEnums.AttachmentType.Item);
-      if (emlAtt) {
-        try {
-          const c = await call(it, "getAttachmentContentAsync", emlAtt.id);
-          const raw = c.format === FMT().Base64 ? bytesToLatin1(b64ToBytes(c.content)) : c.content;
-          zadani = zadaniFromEml(raw);
-        } catch (e) { log("Zadání (.eml) nejde načíst: " + errText(e)); }
-      }
-    }
-
-    const res = analyzeKontrola(kind, html, subject, { myEmail: Office.context.mailbox.userProfile.emailAddress, zadani });
-    if (res.fatal) { log("✖ NIC JSEM NEZMĚNILA: " + res.fatal); return; }
-
-    if (res.subject) await call(it.subject, "setAsync", res.subject);
-    if (res.to) await call(it.to, "setAsync", [{ displayName: res.to.name || res.to.email, emailAddress: res.to.email }]);
-    await call(it.body, "setAsync", res.bodyHtml, { coercionType: Office.CoercionType.Html });
-    showNotes(res.problems);
-    log("✔ Kontrola " + kind + " hotová." + (res.problems.length ? " Projdi žlutá upozornění." : ""));
-
-    listWatch = true;
-    ensureAttHandler(it);
-    showAttChooser(atts);
-    checkAttachments(it);
-  } catch (e) { log("CHYBA: " + errText(e)); }
-}
-
-/* ---------- Výběr příloh k odebrání ---------- */
-
-let chooserAtts = [];
-
-function showAttChooser(atts) {
-  chooserAtts = atts;
-  if (!atts.length) { $("attChooser").hidden = true; return; }
-  document.querySelector('input[name="attMode"][value="all"]').checked = true;
-  $("attPickList").innerHTML = atts.map((a, i) =>
-    '<label><input type="checkbox" data-i="' + i + '" checked> ' + escHtml(a.name) + "</label>").join("");
-  updateAttMode();
-  $("attChooser").hidden = false;
-  $("attChooserOk").focus();
-}
-
-function updateAttMode() {
-  const mode = document.querySelector('input[name="attMode"]:checked').value;
-  $("attPickList").hidden = mode !== "pick";
-}
-
-async function confirmAttChooser() {
-  const it = cur();
-  const mode = document.querySelector('input[name="attMode"]:checked').value;
-  $("attChooser").hidden = true;
-  if (!it || isReadItem(it) || mode === "none") return;
-  const chosen = mode === "all" ? chooserAtts
-    : [...$("attPickList").querySelectorAll("input:checked")].map(c => chooserAtts[+c.dataset.i]);
-  const failed = [];
-  for (const a of chosen) {
-    try { await call(it, "removeAttachmentAsync", a.id); } catch (e) { failed.push(a.name); }
-  }
-  /* Uložit koncept a znovu načíst přílohy – ověření, že jsou opravdu pryč */
-  try { await call(it, "saveAsync"); } catch (e) {}
-  await new Promise(r => setTimeout(r, 500));
-  try {
-    const now = (await call(it, "getAttachmentsAsync")).filter(a => !a.isInline);
-    const still = chosen.filter(a => now.some(n => n.name === a.name && n.size === a.size));
-    if (still.length || failed.length) {
-      log("⚠ Tyto přílohy se nepodařilo odebrat – odeber je ručně:\n• " + [...new Set([...failed, ...still.map(a => a.name)])].join("\n• "));
-    } else log("✔ Odebráno příloh: " + chosen.length + ". Připoj své přílohy.");
-    renderAttList(now);
-  } catch (e) { log("CHYBA: " + errText(e)); }
-}
-
-/* ---------- Šablony ---------- */
-
-function initSablony() {
-  $("btnPrefix1").onclick = () => setSubject(keepFirstPrefix);
-  $("btnPrefix0").onclick = () => setSubject(removeAllPrefixes);
-  $("btnClean").onclick = () => setSubject(cleanSubject);
-  $("btnDochTA").onclick = () => insertDochazka("TA");
-  $("btnDochTEST").onclick = () => insertDochazka("TEST");
-}
-
-async function setSubject(fn) {
-  clearLog();
-  const it = cur();
-  if (!it || isReadItem(it)) return;
-  try {
-    const before = await call(it.subject, "getAsync");
-    const after = fn(before);
-    if (after !== before) await call(it.subject, "setAsync", after);
-  } catch (e) { log("CHYBA: " + errText(e)); }
-}
-
-async function insertDochazka(kind) {
-  clearLog();
-  const it = cur();
-  if (!it || isReadItem(it)) return;
-  try {
-    const subject = await call(it.subject, "getAsync");
-    if (!subject.trim()) await call(it.subject, "setAsync", "docházka " + MESICE[new Date().getMonth()]);
-
-    const html = await call(it.body, "getAsync", Office.CoercionType.Html);
-    const text = htmlToText(html);
-    if (/-\s*odpracováno/i.test(ownPart(text))) { log("Docházka už v e-mailu je – nevkládám ji znovu."); return; }
-    const days = kind === "TA" ? workDaysFromText(text) : "";
-    if (kind === "TA" && !days) log("Počet pracovních dní jsem v e-mailu nenašla – doplň ho ručně.");
-
-    let sig = getSetting("podpis", "") || "";
-    const key = signatureKey(sig);
-    if (sig && key && ownPart(text).includes(key)) sig = "";
-
-    const type = await call(it.body, "getTypeAsync");
-    const block = buildDochazkaHtml(kind, days, detectFontStyle(html), sig);
-    if (type === Office.CoercionType.Html) await call(it.body, "prependAsync", block, { coercionType: Office.CoercionType.Html });
-    else await call(it.body, "prependAsync", htmlToText(block) + "\n\n", { coercionType: Office.CoercionType.Text });
-  } catch (e) { log("CHYBA: " + errText(e)); }
-}
-
-/* ---------- Nastavení ---------- */
-
-function initNastaveni() {
-  const ed = $("sigEditor");
-  ed.innerHTML = getSetting("podpis", "") || "";
-  $("kontrolorInput").value = getSetting("kontrolor", "") || "";
-  const dirty = () => { $("settingsState").textContent = "neuloženo"; $("settingsState").className = "state"; };
-  ed.addEventListener("input", dirty);
-  $("kontrolorInput").addEventListener("input", dirty);
-  $("btnSaveSettings").onclick = async () => {
-    const sig = sanitizeHtml(ed.innerHTML);
-    if (sig.length > 30000) {
-      $("settingsState").textContent = "Podpis je moc velký (obrázky?) – zkus ho bez obrázků.";
-      $("settingsState").className = "state bad";
-      return;
-    }
-    ed.innerHTML = sig;
-    const r1 = await setSetting("podpis", sig);
-    const r2 = await setSetting("kontrolor", $("kontrolorInput").value.trim());
-    const ok = r1 === "ok" && r2 === "ok";
-    $("settingsState").textContent = ok ? "✔ Uloženo" : "✔ Uloženo jen v tomto počítači";
-    $("settingsState").className = "state ok";
-  };
+  log("DEK Panel v" + PANEL_VERSION);
+  if (!inOutlook()) { log("Běží mimo Outlook."); return; }
+  const d = Office.context.diagnostics || {};
+  log("Aplikace: " + d.host + " | " + d.platform + " | " + d.version);
+  log("Účet: " + Office.context.mailbox.userProfile.emailAddress);
+  log("Režim: " + (isReadItem(cur()) ? "čtení" : "psaní") + " | motiv: " + document.documentElement.dataset.theme);
+  const sets = ["1.8", "1.9", "1.12", "1.13", "1.14", "1.15"].map(v => v + "=" + (supports(v) ? "ano" : "ne"));
+  log("Mailbox: " + sets.join(", ") + " | DialogApi 1.2=" + (Office.context.requirements.isSetSupported("DialogApi", "1.2") ? "ano" : "ne"));
+  const st = currentState();
+  log("Nastavení: " + settingsSize(st) + " B z " + ROAMING_LIMIT + " B (sekcí " + config.sections.length + ")");
+  let rs = "?";
+  try { rs = Office.context.roamingSettings.get(CONFIG_KEY) ? "v Outlooku" : "výchozí / jen v prohlížeči"; } catch (e) { rs = "nedostupné"; }
+  log("Panel uložen: " + rs);
 }

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DEK Panel – nastavení</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  <script src="common.js?v=1.2.0"></script>
+  <script>applyThemeEarly();</script>
+  <link rel="stylesheet" href="styles.css?v=1.2.0">
+  <link rel="stylesheet" href="panel.css?v=1.2.0">
+  <link rel="stylesheet" href="nastaveni.css?v=1.2.0">
+</head>
+<body class="settings">
+  <header class="sh">
+    <h1>DEK Panel <span class="sep">|</span> Nastavení</h1>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="panel" role="tab">Panel a tlačítka</button>
+      <button class="tab" data-tab="zaloha" role="tab">Záloha a sdílení</button>
+    </nav>
+  </header>
+
+  <main id="loading" class="muted pad">Načítám nastavení…</main>
+
+  <!-- ====== Panel a tlačítka ====== -->
+  <main id="tab-panel" class="split" hidden>
+    <section class="left">
+      <div class="lhead">
+        <b>Panel</b>
+        <span class="muted small">klikněte na tlačítko pro úpravu</span>
+        <button id="addSection" class="small-btn">+ Sekce</button>
+      </div>
+      <div id="tree"></div>
+    </section>
+    <section class="right" id="editor"></section>
+  </main>
+
+  <!-- ====== Záloha ====== -->
+  <main id="tab-zaloha" class="pad narrow" hidden>
+    <p>Rozložení panelu se ukládá do vašeho účtu v Outlooku (platí na všech vašich počítačích).
+      Pro zálohu nebo sdílení s kolegy panel vyexportujte do souboru, kolega ho pak naimportuje.</p>
+    <div class="btns">
+      <button id="btnExport">Exportovat do souboru</button>
+      <button id="btnImport">Importovat ze souboru…</button>
+      <input id="importFile" type="file" accept=".json,application/json" hidden>
+    </div>
+    <p class="muted small">Export obsahuje sekce, tlačítka a akce.
+      Pokud stažení souboru v Outlooku nejde, zkopírujte text níže; import funguje i vložením textu.</p>
+    <textarea id="jsonBox" class="json" spellcheck="false" placeholder="Sem se vypíše export, nebo sem vložte panel od kolegy a klikněte Importovat text."></textarea>
+    <div class="btns"><button id="btnImportText">Importovat text</button></div>
+    <hr>
+    <button id="btnDefaults">Obnovit výchozí panel</button>
+    <p class="muted small">Nahradí panel výchozím rozložením (jako Atelier panel). Projeví se až po Uložit.</p>
+    <hr>
+    <p class="small">Využité místo v nastavení Outlooku: <b id="sizeInfo">–</b></p>
+  </main>
+
+  <footer class="sf">
+    <button id="btnSave" class="primary">Uložit</button>
+    <button id="btnClose">Zavřít</button>
+    <span id="state" class="state"></span>
+  </footer>
+
+  <script src="settings.js?v=1.2.0"></script>
+  <script src="config.js?v=1.2.0"></script>
+  <script src="msg.js?v=1.2.0"></script>
+  <script src="nastaveni.js?v=1.2.0"></script>
+</body>
+</html>
